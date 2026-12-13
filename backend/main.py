@@ -1,14 +1,19 @@
+import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+from backend.limits import RateLimiter
+from backend.prompt import SYSTEM_PROMPT
 
 load_dotenv()
 
@@ -21,26 +26,65 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "")
 MAX_HISTORY = max(1, int(os.getenv("MAX_HISTORY_MESSAGES", "30")))
 
+ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("ALLOWED_ORIGINS", "https://harshnagar.me,https://www.harshnagar.me").split(",")
+    if origin.strip()
+]
+MAX_USER_CHARS = 1000
+MAX_HISTORY_CHARS = 12000
+MAX_REPLY_TOKENS = 600
+BUSY = "The assistant is unavailable right now. Please try again later."
+
+limiter = RateLimiter(
+    per_minute=int(os.getenv("RATE_PER_MINUTE", "10")),
+    per_day=int(os.getenv("RATE_PER_DAY", "200")),
+)
+log = logging.getLogger("harsh-ai")
+
 app = FastAPI(title="HARSH-AI")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 class ChatMessage(BaseModel):
-    role: str = Field(..., min_length=1)
-    content: str = ""
-    name: str | None = None
+    role: Literal["user", "assistant"]
+    content: str = Field("", max_length=20000)
 
 
 class ChatRequest(BaseModel):
-    messages: list[ChatMessage]
-    system_prompt: str = "You are HARSH-AI, a helpful AI assistant."
+    messages: list[ChatMessage] = Field(..., min_length=1, max_length=500)
+
+
+def origin_allowed(request: Request) -> bool:
+    """Block other websites. Scripts can fake this, so the rate limits cover them."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return True
+    return origin in ALLOWED_ORIGINS or urlsplit(origin).netloc == request.headers.get("host")
+
+
+def visitor_id(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    return forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+
+
+def trim_history(items: list[ChatMessage]) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []
+    total = 0
+    for item in reversed(items[-MAX_HISTORY:]):
+        if not item.content:
+            continue
+        total += len(item.content)
+        if total > MAX_HISTORY_CHARS:
+            break
+        kept.append({"role": item.role, "content": item.content})
+    return kept[::-1]
 
 
 @app.get("/")
@@ -70,21 +114,20 @@ async def config():
 
 
 @app.post("/api/chat")
-async def chat(payload: ChatRequest):
+async def chat(payload: ChatRequest, request: Request):
+    if not origin_allowed(request):
+        raise HTTPException(403, "This website is not allowed to use the chat.")
     if not LLM_API_KEY or not LLM_MODEL:
-        raise HTTPException(500, "LLM_API_KEY and LLM_MODEL are not configured")
+        raise HTTPException(500, BUSY)
 
-    cleaned_messages: list[dict[str, Any]] = []
-    for item in payload.messages[-MAX_HISTORY:]:
-        if not item.content:
-            continue
-        msg: dict[str, Any] = {"role": item.role, "content": item.content}
-        if item.name:
-            msg["name"] = item.name
-        cleaned_messages.append(msg)
+    last = payload.messages[-1]
+    if last.role == "user" and len(last.content) > MAX_USER_CHARS:
+        raise HTTPException(422, f"Messages can be up to {MAX_USER_CHARS} characters.")
+    if not limiter.allow(visitor_id(request)):
+        raise HTTPException(429, "Too many messages. Please wait a minute and try again.")
 
-    messages = [{"role": "system", "content": payload.system_prompt}]
-    messages.extend(cleaned_messages)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages.extend(trim_history(payload.messages))
 
     headers = {
         "Authorization": f"Bearer {LLM_API_KEY}",
@@ -95,6 +138,7 @@ async def chat(payload: ChatRequest):
         "messages": messages,
         "stream": True,
         "temperature": 0.7,
+        "max_tokens": MAX_REPLY_TOKENS,
     }
 
     async def stream():
@@ -108,7 +152,8 @@ async def chat(payload: ChatRequest):
                 ) as r:
                     if r.status_code >= 400:
                         detail = (await r.aread()).decode(errors="replace")
-                        yield f"data: ERROR: {detail}\n\n"
+                        log.error("Provider returned %s: %s", r.status_code, detail)
+                        yield f"data: ERROR: {BUSY}\n\n"
                         yield "data: [DONE]\n\n"
                         return
 
@@ -116,11 +161,9 @@ async def chat(payload: ChatRequest):
                         if not line:
                             continue
                         yield line + "\n\n"
-        except httpx.HTTPError as exc:
-            yield f"data: ERROR: {exc}\n\n"
-            yield "data: [DONE]\n\n"
-        except Exception as exc:
-            yield f"data: ERROR: {exc}\n\n"
+        except Exception:
+            log.exception("Chat stream failed")
+            yield f"data: ERROR: {BUSY}\n\n"
             yield "data: [DONE]\n\n"
 
     return StreamingResponse(stream(), media_type="text/event-stream")
