@@ -19,6 +19,13 @@ The included `render.yaml` configures the Python build command, Uvicorn start co
 
 Never expose API keys in frontend JavaScript.
 
+## Limits
+
+- Instructions for the bot live in `backend/prompt.py`; requests cannot replace them.
+- Other websites are refused. Set `ALLOWED_ORIGINS` (comma separated) to change which sites may call the API.
+- `RATE_PER_MINUTE` (per visitor, default 10) and `RATE_PER_DAY` (everyone, default 200). Counts reset on restart.
+- Messages are limited to 1000 characters; old history is trimmed.
+
 ## Features
 
 - FastAPI backend with streaming chat responses
